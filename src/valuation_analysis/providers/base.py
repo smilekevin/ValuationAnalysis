@@ -42,6 +42,16 @@ class MarketDataProvider(ABC):
     def get_valuation_history(self, symbol: str, years: int = 12) -> ValuationHistorySnapshot:
         return ValuationHistorySnapshot()
 
+    def normalize_forecast_eps_units(
+        self,
+        symbol: str,
+        profile: CompanyProfile,
+        market: MarketSnapshot,
+        valuation_history: ValuationHistorySnapshot,
+        forecast: ForecastSnapshot,
+    ) -> None:
+        return None
+
     def get_company_profile_for_peer(
         self,
         symbol: str,

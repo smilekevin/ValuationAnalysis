@@ -57,6 +57,9 @@ def _growth_rate(current: float | None, baseline: float | None) -> float | None:
 
 
 class FmpProvider(MarketDataProvider):
+    COMMON_ADR_RATIOS = (1, 2, 3, 4, 5, 8, 10)
+    ADR_RATIO_TOLERANCE = 0.20
+
     def __init__(self) -> None:
         self.api_key = settings.fmp_api_key.strip()
         self.base_url = settings.fmp_base_url.rstrip("/")
@@ -907,6 +910,67 @@ class FmpProvider(MarketDataProvider):
             revenue_growth=_growth_rate(next_year_revenue, current_year_revenue),
         )
 
+    def normalize_forecast_eps_units(
+        self,
+        symbol: str,
+        profile: CompanyProfile,
+        market: MarketSnapshot,
+        valuation_history: ValuationHistorySnapshot,
+        forecast: ForecastSnapshot,
+    ) -> None:
+        if not self.enabled or market.price is None or market.price <= 0:
+            return
+
+        raw_eps = market.trailing_eps or forecast.current_year_eps or forecast.next_year_eps
+        if raw_eps is None or raw_eps <= 0:
+            return
+
+        trusted_pe = self._trusted_market_pe(market, valuation_history)
+        if trusted_pe is None:
+            return
+
+        implied_usd_eps = market.price / trusted_pe
+        if implied_usd_eps <= 0:
+            return
+
+        if raw_eps / implied_usd_eps < 3:
+            return
+
+        for currency in self._candidate_eps_currencies(symbol, profile):
+            fx_rate = self._get_usd_to_currency_rate(currency)
+            if fx_rate is None or fx_rate <= 0:
+                continue
+
+            implied_ratio = (implied_usd_eps * fx_rate) / raw_eps
+            snapped_ratio = self._snap_adr_ratio(implied_ratio)
+            if snapped_ratio is None:
+                continue
+
+            scale = snapped_ratio / fx_rate
+            if forecast.current_year_eps is not None and forecast.current_year_eps > 0:
+                forecast.current_year_eps *= scale
+            if forecast.next_year_eps is not None and forecast.next_year_eps > 0:
+                forecast.next_year_eps *= scale
+            forecast.earnings_growth = _growth_rate(
+                forecast.next_year_eps,
+                forecast.current_year_eps,
+            )
+            market.forward_eps = forecast.next_year_eps or forecast.current_year_eps
+            market.forward_pe = (
+                market.price / market.forward_eps
+                if market.forward_eps is not None and market.forward_eps > 0
+                else None
+            )
+            self._log(
+                (
+                    f"{symbol.upper()} EPS 口径已按 ADR 推导校准："
+                    f"{currency} EPS × {snapped_ratio:g} ÷ USD/{currency} 汇率，"
+                    "转换为 USD/ADR 后计算 Forward P/E 和 P/E 情景价。"
+                ),
+                "progress",
+            )
+            return
+
     def get_peer_candidate_symbols(
         self,
         target_symbol: str,
@@ -949,6 +1013,107 @@ class FmpProvider(MarketDataProvider):
 
     def get_peer_candidate_source_label(self, profile: CompanyProfile) -> str:
         return "FMP peers 候选池"
+
+    @classmethod
+    def _trusted_market_pe(
+        cls,
+        market: MarketSnapshot,
+        valuation_history: ValuationHistorySnapshot,
+    ) -> float | None:
+        candidates = [
+            market.trailing_pe,
+            valuation_history.current_trailing_pe,
+            valuation_history.median_trailing_pe,
+        ]
+        valid_candidates = [
+            value
+            for value in candidates
+            if value is not None and 3 <= value <= 100
+        ]
+        return cls._median(valid_candidates)
+
+    @staticmethod
+    def _candidate_eps_currencies(symbol: str, profile: CompanyProfile) -> list[str]:
+        symbol_currency_overrides = {
+            "TSM": "TWD",
+        }
+        country_currency = {
+            "TW": "TWD",
+            "TAIWAN": "TWD",
+            "CN": "CNY",
+            "CHINA": "CNY",
+            "HK": "HKD",
+            "HONG KONG": "HKD",
+            "JP": "JPY",
+            "JAPAN": "JPY",
+            "KR": "KRW",
+            "SOUTH KOREA": "KRW",
+            "IN": "INR",
+            "INDIA": "INR",
+            "BR": "BRL",
+            "BRAZIL": "BRL",
+            "MX": "MXN",
+            "MEXICO": "MXN",
+            "NL": "EUR",
+            "NETHERLANDS": "EUR",
+            "DE": "EUR",
+            "GERMANY": "EUR",
+            "FR": "EUR",
+            "FRANCE": "EUR",
+            "GB": "GBP",
+            "UNITED KINGDOM": "GBP",
+            "UK": "GBP",
+            "CH": "CHF",
+            "SWITZERLAND": "CHF",
+        }
+
+        candidates: list[str] = []
+        override = symbol_currency_overrides.get(symbol.upper())
+        if override:
+            candidates.append(override)
+
+        country = (profile.country or "").strip().upper()
+        mapped_currency = country_currency.get(country)
+        if mapped_currency and mapped_currency not in candidates:
+            candidates.append(mapped_currency)
+
+        for currency in ("TWD", "HKD", "CNY", "JPY", "KRW", "INR", "BRL", "MXN", "EUR", "GBP", "CHF"):
+            if currency not in candidates:
+                candidates.append(currency)
+        return candidates
+
+    def _get_usd_to_currency_rate(self, currency: str) -> float | None:
+        currency = currency.upper()
+        if currency == "USD":
+            return 1.0
+
+        symbol = f"USD{currency}"
+        for endpoint in ("quote", "quote-short"):
+            try:
+                record = self._try_get_first_record(endpoint, {"symbol": symbol})
+            except Exception:
+                record = {}
+            rate = self._pick_value(
+                record,
+                ["price", "bid", "ask", "open", "previousClose"],
+            )
+            if rate is not None and rate > 0:
+                return rate
+        return None
+
+    @classmethod
+    def _snap_adr_ratio(cls, implied_ratio: float) -> float | None:
+        if implied_ratio <= 0:
+            return None
+
+        nearest = min(
+            cls.COMMON_ADR_RATIOS,
+            key=lambda ratio: abs(ratio - implied_ratio),
+        )
+        relative_error = abs(nearest - implied_ratio) / nearest
+        if relative_error <= cls.ADR_RATIO_TOLERANCE:
+            return float(nearest)
+        return None
 
     def _get_first_record(self, endpoint: str, params: dict[str, object]) -> dict:
         records = self._get_records(endpoint, params)

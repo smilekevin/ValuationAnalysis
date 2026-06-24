@@ -13,11 +13,14 @@ def enrich_market_with_forecast(
     market: MarketSnapshot,
     forecast: ForecastSnapshot,
 ) -> None:
-    if market.forward_eps is None:
-        market.forward_eps = forecast.next_year_eps or forecast.current_year_eps
+    forecast_eps = forecast.next_year_eps or forecast.current_year_eps
+    has_suspicious_forecast_eps = _has_suspicious_forecast_eps_scale(market, forecast_eps)
+    if market.forward_eps is None and not has_suspicious_forecast_eps:
+        market.forward_eps = forecast_eps
 
     if (
         market.forward_pe is None
+        and not has_suspicious_forecast_eps
         and market.price is not None
         and market.forward_eps is not None
         and market.forward_eps > 0
@@ -119,3 +122,22 @@ def _has_suspicious_low_trailing_pe(market: MarketSnapshot) -> bool:
     ):
         return True
     return False
+
+
+def _has_suspicious_forecast_eps_scale(
+    market: MarketSnapshot,
+    forecast_eps: float | None,
+) -> bool:
+    if (
+        forecast_eps is None
+        or forecast_eps <= 0
+        or market.price is None
+        or market.price <= 10
+    ):
+        return False
+
+    implied_forward_pe = market.price / forecast_eps
+    if implied_forward_pe >= 3:
+        return False
+
+    return market.trailing_pe is not None and market.trailing_pe >= 8

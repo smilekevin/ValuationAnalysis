@@ -77,6 +77,9 @@ const VALUATION_HISTORY_METRICS = {
   },
 };
 const PRICE_SIMULATION_PE_MAX = 100;
+const PRICE_SIMULATION_EPS_PE_MIN = 3;
+const PRICE_SIMULATION_PE_MISMATCH_RATIO_MIN = 0.25;
+const PRICE_SIMULATION_PE_MISMATCH_RATIO_MAX = 4;
 
 function syncStatusToggleLabel() {
   statusLogToggle.textContent = statusLogCard.open ? "收起日志" : "展开日志";
@@ -180,6 +183,46 @@ function percentileValue(values, percentile) {
   return sortedValues[lowerIndex] * (1 - weight) + sortedValues[upperIndex] * weight;
 }
 
+function hasEpsPriceScaleMismatch(currentPrice, eps, data, historicalPeValues) {
+  if (!eps || eps <= 0 || !currentPrice || currentPrice <= 0) {
+    return false;
+  }
+
+  const impliedPe = Number(currentPrice) / Number(eps);
+  const anchors = [
+    data.market?.trailing_pe,
+    data.valuation_history?.current_trailing_pe,
+    data.valuation_history?.median_trailing_pe,
+    historicalPeValues[historicalPeValues.length - 1],
+    percentileValue(historicalPeValues, 0.5),
+  ]
+    .filter((value) => Number.isFinite(Number(value)))
+    .map(Number)
+    .filter((value) => value > 0 && value <= PRICE_SIMULATION_PE_MAX);
+  if (!anchors.length) {
+    return false;
+  }
+
+  const medianAnchor = percentileValue(anchors, 0.5);
+  if (!medianAnchor || medianAnchor <= 0) {
+    return false;
+  }
+
+  if (
+    currentPrice > 10 &&
+    impliedPe < PRICE_SIMULATION_EPS_PE_MIN &&
+    medianAnchor >= 8
+  ) {
+    return true;
+  }
+
+  const ratio = impliedPe / medianAnchor;
+  return (
+    ratio < PRICE_SIMULATION_PE_MISMATCH_RATIO_MIN ||
+    ratio > PRICE_SIMULATION_PE_MISMATCH_RATIO_MAX
+  );
+}
+
 function trendClass(value) {
   if (value === null || value === undefined || Number.isNaN(Number(value))) {
     return "trend-neutral";
@@ -244,14 +287,23 @@ function renderPriceSimulation(data, currency) {
     (period) => Number.isFinite(Number(period.diluted_eps)) && Number(period.diluted_eps) < 0
   );
   const hasExtremePe = historicalPeValues.some((value) => value > PRICE_SIMULATION_PE_MAX);
+  const hasEpsScaleMismatch = hasEpsPriceScaleMismatch(currentPrice, eps, data, historicalPeValues);
   const peSkipReasons = [
     hasNegativeQuarterEps ? "历史季度 EPS 出现负数" : null,
     hasExtremePe ? `历史 P/E 出现超过 ${PRICE_SIMULATION_PE_MAX}x 的极端值` : null,
+    hasEpsScaleMismatch ? "明年 EPS 与当前股价/历史 P/E 口径不一致" : null,
     !eps || eps <= 0 ? "明年 EPS 为负或缺失" : null,
   ].filter(Boolean);
   const sections = [];
 
-  if (eps && eps > 0 && historicalPeValues.length && !hasNegativeQuarterEps && !hasExtremePe) {
+  if (
+    eps &&
+    eps > 0 &&
+    historicalPeValues.length &&
+    !hasNegativeQuarterEps &&
+    !hasExtremePe &&
+    !hasEpsScaleMismatch
+  ) {
     const latestPe = historicalPeValues[historicalPeValues.length - 1] ?? null;
     const recentFourPe = average(historicalPeValues.slice(-4));
     const recentTwoYearPe = average(historicalPeValues.slice(-8));
