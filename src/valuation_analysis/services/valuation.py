@@ -28,6 +28,9 @@ class ValuationService:
     VALUATION_HISTORY_YEARS = 12
     EARNINGS_EVENT_LIMIT = 10
     PRICE_SIMULATION_PE_MAX = 100
+    PRICE_SIMULATION_EPS_PE_MIN = 3
+    PRICE_SIMULATION_PE_MISMATCH_RATIO_MIN = 0.25
+    PRICE_SIMULATION_PE_MISMATCH_RATIO_MAX = 4
 
     def __init__(self, provider: MarketDataProvider) -> None:
         self.provider = provider
@@ -64,6 +67,13 @@ class ValuationService:
             )
 
             enrich_market_with_valuation_history(market, valuation_history)
+            self.provider.normalize_forecast_eps_units(
+                symbol,
+                profile,
+                market,
+                valuation_history,
+                forecast,
+            )
             enrich_market_with_forecast(market, forecast)
             enrich_market_with_financial_history(market, financial_history, execution)
             self._enrich_valuation_history_snapshot(valuation_history, market)
@@ -392,12 +402,20 @@ class ValuationService:
         )
 
         eps = forecast.next_year_eps if forecast.next_year_eps is not None else market.forward_eps
+        has_eps_price_scale_mismatch = ValuationService._has_eps_price_scale_mismatch(
+            current_price,
+            eps,
+            market,
+            valuation_history,
+            historical_pe_values,
+        )
         if (
             eps is not None
             and eps > 0
             and historical_pe_values
             and not has_negative_quarter_eps
             and not has_extreme_pe
+            and not has_eps_price_scale_mismatch
         ):
             pe_multiples = ValuationService._simulation_multiples(
                 historical_pe_values,
@@ -485,7 +503,13 @@ class ValuationService:
             f"{upside_20_count} 个高出当前价 20% 以上，{upside_count} 个高于当前价，"
             f"{downside_count} 个低于当前价；{conclusion}"
         )
-        if has_negative_quarter_eps or has_extreme_pe or eps is None or eps <= 0:
+        if (
+            has_negative_quarter_eps
+            or has_extreme_pe
+            or has_eps_price_scale_mismatch
+            or eps is None
+            or eps <= 0
+        ):
             skip_reasons = [
                 "历史季度 EPS 出现负数" if has_negative_quarter_eps else None,
                 (
@@ -493,6 +517,7 @@ class ValuationService:
                     if has_extreme_pe
                     else None
                 ),
+                "明年 EPS 与当前股价/历史 P/E 口径不一致" if has_eps_price_scale_mismatch else None,
                 "明年 EPS 为负或缺失" if eps is None or eps <= 0 else None,
             ]
             skip_reasons = [reason for reason in skip_reasons if reason]
@@ -518,6 +543,52 @@ class ValuationService:
             for value in candidates
             if value is not None and value > 0
         ]
+
+    @staticmethod
+    def _has_eps_price_scale_mismatch(
+        current_price: float,
+        eps: float | None,
+        market: MarketSnapshot,
+        valuation_history: ValuationHistorySnapshot,
+        historical_pe_values: list[float],
+    ) -> bool:
+        if eps is None or eps <= 0 or current_price <= 0:
+            return False
+
+        implied_pe = current_price / eps
+        anchors = [
+            market.trailing_pe,
+            valuation_history.current_trailing_pe,
+            valuation_history.median_trailing_pe,
+            historical_pe_values[-1] if historical_pe_values else None,
+            ValuationService._median(historical_pe_values),
+        ]
+        valid_anchors = [
+            anchor
+            for anchor in anchors
+            if anchor is not None
+            and anchor > 0
+            and anchor <= ValuationService.PRICE_SIMULATION_PE_MAX
+        ]
+        if not valid_anchors:
+            return False
+
+        median_anchor = ValuationService._median(valid_anchors)
+        if median_anchor is None or median_anchor <= 0:
+            return False
+
+        if (
+            current_price > 10
+            and implied_pe < ValuationService.PRICE_SIMULATION_EPS_PE_MIN
+            and median_anchor >= 8
+        ):
+            return True
+
+        ratio = implied_pe / median_anchor
+        return (
+            ratio < ValuationService.PRICE_SIMULATION_PE_MISMATCH_RATIO_MIN
+            or ratio > ValuationService.PRICE_SIMULATION_PE_MISMATCH_RATIO_MAX
+        )
 
     @staticmethod
     def _score_history_valuation(
@@ -555,6 +626,20 @@ class ValuationService:
         if not valid_values:
             return None
         return sum(valid_values) / len(valid_values)
+
+    @staticmethod
+    def _median(values: list[float]) -> float | None:
+        valid_values = sorted(
+            value
+            for value in values
+            if value is not None
+        )
+        if not valid_values:
+            return None
+        middle = len(valid_values) // 2
+        if len(valid_values) % 2 == 1:
+            return valid_values[middle]
+        return (valid_values[middle - 1] + valid_values[middle]) / 2
 
     @staticmethod
     def _score_growth_quality(
